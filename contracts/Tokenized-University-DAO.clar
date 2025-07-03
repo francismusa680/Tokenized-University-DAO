@@ -8,6 +8,12 @@
 (define-constant ERR_INSUFFICIENT_TOKENS (err u106))
 (define-constant ERR_INVALID_AMOUNT (err u107))
 (define-constant ERR_PROPOSAL_NOT_PASSED (err u108))
+(define-constant REWARD_PROPOSAL_CREATION u10)
+(define-constant REWARD_VOTING_PARTICIPATION u5)
+(define-constant REWARD_MILESTONE_ACHIEVEMENT u50)
+(define-constant ERR_NO_REWARDS_AVAILABLE (err u109))
+(define-constant ERR_REWARD_ALREADY_CLAIMED (err u110))
+
 
 (define-fungible-token university-token)
 
@@ -348,4 +354,136 @@
       )
     "not-found"
   )
+)
+
+(define-map member-rewards
+  { member: principal }
+  { 
+    total-earned: uint,
+    total-claimed: uint,
+    proposals-created: uint,
+    votes-cast: uint,
+    last-activity-block: uint
+  }
+)
+
+(define-map reward-milestones
+  { member: principal, milestone-type: (string-ascii 20) }
+  { achieved: bool, reward-amount: uint }
+)
+
+(define-data-var reward-pool uint u1000)
+
+(define-public (claim-rewards)
+  (let
+    (
+      (member-data (default-to 
+        { total-earned: u0, total-claimed: u0, proposals-created: u0, votes-cast: u0, last-activity-block: u0 }
+        (map-get? member-rewards { member: tx-sender })
+      ))
+      (available-rewards (- (get total-earned member-data) (get total-claimed member-data)))
+    )
+    (asserts! (> available-rewards u0) ERR_NO_REWARDS_AVAILABLE)
+    (asserts! (>= (var-get reward-pool) available-rewards) ERR_INSUFFICIENT_TOKENS)
+    
+    (try! (ft-mint? university-token available-rewards tx-sender))
+    (var-set reward-pool (- (var-get reward-pool) available-rewards))
+    (var-set total-supply (+ (var-get total-supply) available-rewards))
+    
+    (map-set member-rewards
+      { member: tx-sender }
+      (merge member-data { total-claimed: (get total-earned member-data) })
+    )
+    
+    (ok available-rewards)
+  )
+)
+
+(define-private (award-proposal-reward (member principal))
+  (let
+    (
+      (current-data (default-to 
+        { total-earned: u0, total-claimed: u0, proposals-created: u0, votes-cast: u0, last-activity-block: u0 }
+        (map-get? member-rewards { member: member })
+      ))
+    )
+    (map-set member-rewards
+      { member: member }
+      {
+        total-earned: (+ (get total-earned current-data) REWARD_PROPOSAL_CREATION),
+        total-claimed: (get total-claimed current-data),
+        proposals-created: (+ (get proposals-created current-data) u1),
+        votes-cast: (get votes-cast current-data),
+        last-activity-block: stacks-block-height
+      }
+    )
+    (check-and-award-milestone member "active-proposer")
+  )
+)
+
+(define-private (award-voting-reward (member principal))
+  (let
+    (
+      (current-data (default-to 
+        { total-earned: u0, total-claimed: u0, proposals-created: u0, votes-cast: u0, last-activity-block: u0 }
+        (map-get? member-rewards { member: member })
+      ))
+    )
+    (map-set member-rewards
+      { member: member }
+      {
+        total-earned: (+ (get total-earned current-data) REWARD_VOTING_PARTICIPATION),
+        total-claimed: (get total-claimed current-data),
+        proposals-created: (get proposals-created current-data),
+        votes-cast: (+ (get votes-cast current-data) u1),
+        last-activity-block: stacks-block-height
+      }
+    )
+    (check-and-award-milestone member "active-voter")
+  )
+)
+
+(define-private (check-and-award-milestone (member principal) (milestone-type (string-ascii 20)))
+  (let
+    (
+      (member-data (unwrap-panic (map-get? member-rewards { member: member })))
+      (milestone-key { member: member, milestone-type: milestone-type })
+      (existing-milestone (map-get? reward-milestones milestone-key))
+    )
+    (if (is-none existing-milestone)
+      (if (or 
+            (and (is-eq milestone-type "active-proposer") (>= (get proposals-created member-data) u5))
+            (and (is-eq milestone-type "active-voter") (>= (get votes-cast member-data) u10))
+          )
+        (begin
+          (map-set reward-milestones
+            milestone-key
+            { achieved: true, reward-amount: REWARD_MILESTONE_ACHIEVEMENT }
+          )
+          (map-set member-rewards
+            { member: member }
+            (merge member-data { total-earned: (+ (get total-earned member-data) REWARD_MILESTONE_ACHIEVEMENT) })
+          )
+          true
+        )
+        true
+      )
+      true
+    )
+  )
+)
+
+(define-read-only (get-member-rewards (member principal))
+  (map-get? member-rewards { member: member })
+)
+
+(define-read-only (get-available-rewards (member principal))
+  (match (map-get? member-rewards { member: member })
+    data (- (get total-earned data) (get total-claimed data))
+    u0
+  )
+)
+
+(define-read-only (get-reward-pool-balance)
+  (var-get reward-pool)
 )
