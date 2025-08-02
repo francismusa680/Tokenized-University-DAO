@@ -14,6 +14,13 @@
 (define-constant ERR_NO_REWARDS_AVAILABLE (err u109))
 (define-constant ERR_REWARD_ALREADY_CLAIMED (err u110))
 
+(define-constant ERR_AMENDMENT_NOT_FOUND (err u111))
+(define-constant ERR_INVALID_AMENDMENT (err u112))
+(define-constant ERR_AMENDMENT_VOTING_ENDED (err u113))
+(define-constant MIN_AMENDMENT_SUPPORT u50)
+
+(define-data-var next-amendment-id uint u1)
+
 
 (define-fungible-token university-token)
 
@@ -486,4 +493,108 @@
 
 (define-read-only (get-reward-pool-balance)
   (var-get reward-pool)
+)
+
+(define-map proposal-amendments
+  { proposal-id: uint, amendment-id: uint }
+  {
+    title: (string-ascii 100),
+    description: (string-ascii 300),
+    proposed-changes: (string-ascii 400),
+    proposer: principal,
+    support-votes: uint,
+    created-block: uint,
+    status: (string-ascii 10)
+  }
+)
+
+(define-map amendment-votes
+  { proposal-id: uint, amendment-id: uint, voter: principal }
+  { supported: bool, vote-weight: uint }
+)
+
+(define-public (propose-amendment 
+  (proposal-id uint)
+  (title (string-ascii 100))
+  (description (string-ascii 300))
+  (proposed-changes (string-ascii 400))
+)
+  (let
+    (
+      (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) ERR_PROPOSAL_NOT_FOUND))
+      (amendment-id (var-get next-amendment-id))
+      (voter-balance (ft-get-balance university-token tx-sender))
+    )
+    (asserts! (> voter-balance u0) ERR_NOT_AUTHORIZED)
+    (asserts! (<= stacks-block-height (get end-block proposal)) ERR_VOTING_ENDED)
+    (asserts! (> (len title) u0) ERR_INVALID_AMENDMENT)
+    (asserts! (> (len proposed-changes) u0) ERR_INVALID_AMENDMENT)
+    
+    (map-set proposal-amendments
+      { proposal-id: proposal-id, amendment-id: amendment-id }
+      {
+        title: title,
+        description: description,
+        proposed-changes: proposed-changes,
+        proposer: tx-sender,
+        support-votes: u0,
+        created-block: stacks-block-height,
+        status: "active"
+      }
+    )
+    
+    (var-set next-amendment-id (+ amendment-id u1))
+    (ok amendment-id)
+  )
+)
+
+(define-public (vote-on-amendment 
+  (proposal-id uint)
+  (amendment-id uint)
+  (support bool)
+  (vote-weight uint)
+)
+  (let
+    (
+      (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) ERR_PROPOSAL_NOT_FOUND))
+      (amendment (unwrap! (map-get? proposal-amendments { proposal-id: proposal-id, amendment-id: amendment-id }) ERR_AMENDMENT_NOT_FOUND))
+      (voter-balance (ft-get-balance university-token tx-sender))
+      (existing-vote (map-get? amendment-votes { proposal-id: proposal-id, amendment-id: amendment-id, voter: tx-sender }))
+    )
+    (asserts! (is-none existing-vote) ERR_ALREADY_VOTED)
+    (asserts! (<= stacks-block-height (get end-block proposal)) ERR_AMENDMENT_VOTING_ENDED)
+    (asserts! (<= vote-weight voter-balance) ERR_INSUFFICIENT_TOKENS)
+    (asserts! (> vote-weight u0) ERR_INVALID_AMOUNT)
+    (asserts! (is-eq (get status amendment) "active") ERR_AMENDMENT_VOTING_ENDED)
+    
+    (map-set amendment-votes
+      { proposal-id: proposal-id, amendment-id: amendment-id, voter: tx-sender }
+      { supported: support, vote-weight: vote-weight }
+    )
+    
+    (if support
+      (map-set proposal-amendments
+        { proposal-id: proposal-id, amendment-id: amendment-id }
+        (merge amendment { support-votes: (+ (get support-votes amendment) vote-weight) })
+      )
+      true
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-amendment (proposal-id uint) (amendment-id uint))
+  (map-get? proposal-amendments { proposal-id: proposal-id, amendment-id: amendment-id })
+)
+
+(define-read-only (get-amendment-vote (proposal-id uint) (amendment-id uint) (voter principal))
+  (map-get? amendment-votes { proposal-id: proposal-id, amendment-id: amendment-id, voter: voter })
+)
+
+(define-read-only (is-amendment-approved (proposal-id uint) (amendment-id uint))
+  (match (map-get? proposal-amendments { proposal-id: proposal-id, amendment-id: amendment-id })
+    amendment (>= (get support-votes amendment) MIN_AMENDMENT_SUPPORT)
+    false
+  )
 )
